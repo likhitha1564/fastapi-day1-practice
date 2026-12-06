@@ -1,29 +1,63 @@
 
-from fastapi import FastAPI,HTTPException,status
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel
+from sqlmodel import SQLModel, Field, Session, create_engine, select
 
 app = FastAPI()
 
+
+# Model for receiving task data from the API
 class TaskCreate(BaseModel):
     title: str
     description: str
     completed: bool
 
 
-tasks = [
-    {"id": 1, "title": "Task 1", "description": "This is task 1", "completed": False},
-    {"id": 2, "title": "Task 2", "description": "This is task 2", "completed": True},
-    {"id": 3, "title": "Task 3", "description": "This is task 3", "completed": False}
-]
+# Database table model
+class Task(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    title: str
+    description: str
+    completed: bool
+
+
+# Database configuration
+sqlite_url = "sqlite:///tasks.db"
+engine = create_engine(sqlite_url, echo=True)
+
+
+# Create database tables
+def create_db_and_tables():
+    SQLModel.metadata.create_all(engine)
+
+
+@app.on_event("startup")
+def on_startup():
+    create_db_and_tables()
+
+
+# Old in-memory list.
+# tasks = [
+#     {"id": 1, "title": "Task 1", "description": "This is task 1", "completed": False},
+#     {"id": 2, "title": "Task 2", "description": "This is task 2", "completed": True},
+#     {"id": 3, "title": "Task 3", "description": "This is task 3", "completed": False}
+# ]
 
 
 @app.get("/")
 async def root():
     return {"message": "Hello World"}
 
+
+# GET all tasks from SQLite database
 @app.get("/tasks")
-async def get_all_tasks():
-    return tasks
+def get_all_tasks():
+    with Session(engine) as session:
+        tasks = session.exec(select(Task)).all()
+        return tasks
+
 
 @app.get("/items/{item_id}")
 async def get_item(item_id: int):
@@ -31,44 +65,65 @@ async def get_item(item_id: int):
 
 
 @app.get("/tasks/{task_id}")
-async def get_task(task_id: int):
-    for task in tasks:
-        if task["id"] == task_id:
-            return task
-    # return {"error": "Task not found"} If we do this , we get the status code as 200 even if the task is not found instead of 404 , so we wrote the below line
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+def get_task(task_id: int):
+    with Session(engine) as session:
+        task = session.get(Task, task_id)
 
+        if not task:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Task not found"
+            )
 
-@app.post("/tasks",status_code=status.HTTP_201_CREATED)
-async def create_task(task: TaskCreate):
-    new_task = {
-        "id": len(tasks) + 1,
-        "title": task.title,
-        "description": task.description,
-        "completed": task.completed
-    }
+        return task
 
-    tasks.append(new_task)
-
-    return new_task
+# POST a new task into SQLite database
+@app.post("/tasks", status_code=status.HTTP_201_CREATED)
+def create_task(task: TaskCreate):
+    with Session(engine) as session:
+        db_task = Task.model_validate(task)
+        session.add(db_task)
+        session.commit()
+        session.refresh(db_task)
+        return db_task
 
 
 @app.put("/tasks/{task_id}")
-async def update_task(task_id: int, task: TaskCreate):
-    for existing_task in tasks:
-        if existing_task["id"] == task_id:
-            existing_task["title"] = task.title
-            existing_task["description"] = task.description
-            existing_task["completed"] = task.completed
-            return existing_task
+def update_task(task_id: int, task: TaskCreate):
+    with Session(engine) as session:
+        db_task = session.get(Task, task_id)
 
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+        if not db_task:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Task not found"
+            )
 
-@app.delete("/tasks/{task_id}",status_code=status.HTTP_204_NO_CONTENT)
-async def delete_task(task_id: int):
-    for existing_task in tasks:
-        if existing_task["id"] == task_id:
-            tasks.remove(existing_task)
-            return
+        task_data = task.model_dump()
 
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+        db_task.title = task_data["title"]
+        db_task.description = task_data["description"]
+        db_task.completed = task_data["completed"]
+
+        session.add(db_task)
+        session.commit()
+        session.refresh(db_task)
+
+        return db_task
+
+
+@app.delete("/tasks/{task_id}")
+def delete_task(task_id: int):
+    with Session(engine) as session:
+        task = session.get(Task, task_id)
+
+        if not task:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Task not found"
+            )
+
+        session.delete(task)
+        session.commit()
+
+        return {"message": "Task deleted successfully"}
